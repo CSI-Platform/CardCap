@@ -2,7 +2,7 @@
 
 Turn business cards, email signatures, and business websites into contacts you can import into your CRM.
 
-[Open CardCap](https://cc.csi.run/)
+[Open CardCap](https://card.csi.run/)
 
 ## From source to contact
 

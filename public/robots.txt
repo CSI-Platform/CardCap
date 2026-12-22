@@ -2,4 +2,4 @@ User-agent: *
 Allow: /
 Disallow: /api/
 
-Sitemap: https://cc.csi.run/sitemap.xml
+Sitemap: https://card.csi.run/sitemap.xml

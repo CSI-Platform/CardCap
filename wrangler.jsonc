@@ -6,18 +6,28 @@
   "compatibility_date": "2026-06-07",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {
+    "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": true
   },
+  "routes": [
+    { "pattern": "card.csi.run", "custom_domain": true },
+    { "pattern": "cc.csi.run", "custom_domain": true }
+  ],
   "observability": {
     "enabled": true,
     "redact_query_string": true,
-    "head_sampling_rate": 1
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
   },
   "vars": {
     "AI_EXTRACTOR": "openai",
     "OPENAI_MODEL": "gpt-5.4-mini",
-    "SENDER_EMAIL": "cody@copperstateit.com",
+    "SENDER_EMAIL": "cardcap@notify.copperstateit.com",
+    "PUBLIC_ORIGIN": "https://card.csi.run",
     "TURNSTILE_SITE_KEY": "0x4AAAAAADix1GoVxjHxnCXP"
   },
   "d1_databases": [
@@ -39,6 +49,7 @@
     { "name": "RL_LINK_IP", "namespace_id": "1002", "simple": { "limit": 5, "period": 60 } },
     { "name": "RL_UPLOAD", "namespace_id": "1003", "simple": { "limit": 10, "period": 60 } },
     { "name": "RL_PASSWORD_EMAIL", "namespace_id": "1004", "simple": { "limit": 2, "period": 60 } },
-    { "name": "RL_PASSWORD_IP", "namespace_id": "1005", "simple": { "limit": 5, "period": 60 } }
+    { "name": "RL_PASSWORD_IP", "namespace_id": "1005", "simple": { "limit": 5, "period": 60 } },
+    { "name": "RL_CARD_CONNECT", "namespace_id": "1006", "simple": { "limit": 10, "period": 60 } }
   ]
 }

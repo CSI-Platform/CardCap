@@ -35,3 +35,6 @@ cardcap-live-cookie.tmp
 .claude/
 test-results/
 playwright-report/
+
+# Local scratch/experiment outputs.
+output/

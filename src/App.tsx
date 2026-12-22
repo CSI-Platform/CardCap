@@ -3,6 +3,7 @@ import './App.css'
 import { LoginGate } from './components/LoginGate'
 import { Dashboard, type CaptureMode } from './components/Dashboard'
 import { Menu } from './components/Menu'
+import { MyCardPanel } from './components/MyCardPanel'
 import { SessionPanel, type SessionProblem } from './components/SessionPanel'
 import { SignOutConfirm } from './components/SignOutConfirm'
 import { ApiError, apiGet, apiJson, apiUpload, relativeEdgeUrl } from './lib/api'
@@ -26,6 +27,7 @@ function App() {
   const [userEmail, setUserEmail] = useState('')
   const [accessMode, setAccessMode] = useState(false)
   const [photoTab, setPhotoTab] = useState(false)
+  const [activeTab, setActiveTab] = useState<'contacts' | 'card'>('contacts')
   const [confirmSignOut, setConfirmSignOut] = useState(false)
   const [passwordPanelOpen, setPasswordPanelOpen] = useState(false)
   const [accountPassword, setAccountPassword] = useState('')
@@ -292,6 +294,7 @@ function App() {
     setContacts([])
     setCaptureInput('')
     setCaptureMode(null)
+    setActiveTab('contacts')
     setPasswordPanelOpen(false)
     setAccountPassword('')
     setAccountPasswordConfirm('')
@@ -397,7 +400,7 @@ function App() {
 
   const isPreview = Boolean(draft?.source && !contacts.some(contact => contact.id === draft.id))
   const duplicate = isPreview && draft ? findDuplicateContact(draft, contacts) : null
-  const view = draft ? 'edit' : loading && !contacts.length ? 'loading' : 'list'
+  const view = activeTab === 'card' ? 'card' : draft ? 'edit' : loading && !contacts.length ? 'loading' : 'list'
 
   return (
     <div className={`app-shell${authRequired ? ' signed-out' : ''}`}>
@@ -410,6 +413,7 @@ function App() {
         <a className="brand" href="/" aria-label="CardCap dashboard" onClick={event => {
           if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
           event.preventDefault()
+          setActiveTab('contacts')
           selectContact(null)
           setQuery('')
           setStatusFilter('')
@@ -427,7 +431,24 @@ function App() {
         </a>
         {!authRequired && (
           <div className="toolbar">
-            <button className="btn primary" type="button" onClick={() => fileInput.current?.click()} disabled={busy}>
+            <button
+              className={`btn toolbar-mycard${activeTab === 'card' ? ' active-nav' : ''}`}
+              type="button"
+              aria-current={activeTab === 'card' ? 'page' : undefined}
+              onClick={() => {
+                setError('')
+                setNotice('')
+                if (activeTab === 'card') {
+                  setActiveTab('contacts')
+                } else {
+                  selectContact(null)
+                  setActiveTab('card')
+                }
+              }}
+            >
+              My Card
+            </button>
+            <button className="btn primary toolbar-add" type="button" onClick={() => { setActiveTab('contacts'); fileInput.current?.click() }} disabled={busy}>
               <span className="add-symbol" aria-hidden="true">+</span>
               Add cards
             </button>
@@ -440,7 +461,7 @@ function App() {
               multiple
               onChange={(event) => void handleFiles(event.currentTarget.files)}
             />
-            <button className="btn" type="button" onClick={() => importInput.current?.click()} disabled={busy}>
+            <button className="btn toolbar-import" type="button" onClick={() => { setActiveTab('contacts'); importInput.current?.click() }} disabled={busy}>
               Import
             </button>
             <input
@@ -541,6 +562,22 @@ function App() {
 
       {!authRequired && (
         <main className={`workspace view-${view}${photoTab ? ' show-photo' : ''}`} id="main" tabIndex={-1}>
+          {view === 'card' && (
+            <MyCardPanel
+              userEmail={userEmail}
+              onBack={() => {
+                setActiveTab('contacts')
+                setError('')
+                setNotice('')
+              }}
+              onError={fail}
+              onNotice={(message) => {
+                setError('')
+                setNotice(message)
+              }}
+            />
+          )}
+
           {view === 'loading' && <div className="empty">Loading contacts...</div>}
 
           {view === 'list' && (
@@ -620,7 +657,10 @@ function App() {
                       >
                         {contact.sourceImageUrl ? <img src={contact.sourceImageUrl} alt="" /> : <span className="avatar-fallback" aria-hidden="true">{contactDisplayName(contact).trim().charAt(0).toUpperCase()}</span>}
                         <span className="contact-text">
-                          <strong>{contactDisplayName(contact)}</strong>
+                          <span className="contact-title-line">
+                            <strong>{contactDisplayName(contact)}</strong>
+                            {contact.captureSource === 'qr_card' && <span className="qr-badge">QR swap</span>}
+                          </span>
                           <small>{[contact.company, contact.role].filter(Boolean).join(' - ') || contact.email || 'Needs review'}</small>
                         </span>
                         <span className="contact-status">{contact.status}</span>
@@ -647,7 +687,7 @@ function App() {
                       Details
                     </button>
                     <button type="button" aria-pressed={photoTab} onClick={() => setPhotoTab(true)}>
-                      {draft.source ? 'Source' : 'Card photo'}
+                      {draft.source || draft.captureSource === 'qr_card' ? 'Source' : 'Card photo'}
                     </button>
                   </div>
                 </div>
@@ -655,8 +695,9 @@ function App() {
                   <div className="editor-head">
                     <div>
                       <h2>{contactDisplayName(draft)}</h2>
-                      <p>{[draft.company, draft.role].filter(Boolean).join(' - ') || 'Extracted card draft'}</p>
+                      <p>{[draft.company, draft.role].filter(Boolean).join(' - ') || (draft.captureSource === 'qr_card' ? 'Captured via QR card swap' : 'Extracted card draft')}</p>
                       <div className="head-flags">
+                        {draft.captureSource === 'qr_card' && <span className="qr-chip">QR card swap</span>}
                         {contactNeedsReview(draft) && <span className="review-chip">Needs review</span>}
                         <span className="confidence" title="How sure CardCap is about what it read">
                           {Math.round(draft.extractionConfidence * 100)}% confidence
@@ -755,9 +796,9 @@ function App() {
                 </div>
               </section>
 
-              <aside className="source-panel" aria-label={draft.source ? 'Contact source' : 'Card photo'}>
+              <aside className="source-panel" aria-label={draft.source || draft.captureSource === 'qr_card' ? 'Contact source' : 'Card photo'}>
                 <div className="source-head">
-                  <h2>{draft.source ? 'Contact source' : 'Card photo'}</h2>
+                  <h2>{draft.source || draft.captureSource === 'qr_card' ? 'Contact source' : 'Card photo'}</h2>
                   {draft.sourceImageUrl && (
                     <a href={draft.sourceImageUrl} target="_blank" rel="noreferrer">
                       Open full size
@@ -765,6 +806,15 @@ function App() {
                   )}
                 </div>
                 <div className="source-body">
+                  {draft.captureSource === 'qr_card' && (
+                    <div className="capture-evidence">
+                      <strong>QR card swap</strong>
+                      <small>Captured {new Date(draft.createdAt).toLocaleDateString()}</small>
+                      {draft.tags.filter((tag) => tag !== 'qr-card').length > 0 && (
+                        <p>Event tags: {draft.tags.filter((tag) => tag !== 'qr-card').join(', ')}</p>
+                      )}
+                    </div>
+                  )}
                   {draft.source && <div className="capture-evidence">
                     {draft.source.url ? <a href={draft.source.url} target="_blank" rel="noreferrer">View source page</a> : <strong>Pasted text</strong>}
                     <small>Captured {new Date(draft.source.checkedAt).toLocaleDateString()}</small>
@@ -772,7 +822,7 @@ function App() {
                   </div>}
                   {draft.sourceImageUrl ? (
                     <img src={draft.sourceImageUrl} alt={`Business card for ${draft.name || 'contact'}`} />
-                  ) : !draft.source && (
+                  ) : !draft.source && draft.captureSource !== 'qr_card' && (
                     <div className="empty">This contact has no card photo.</div>
                   )}
                 </div>

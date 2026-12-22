@@ -168,7 +168,7 @@ export async function allowed(limiter: RateLimiter | undefined, key: string): Pr
   return success
 }
 
-async function verifyTurnstile(env: Env, token: string, ip: string): Promise<boolean> {
+export async function verifyTurnstile(env: Env, token: string, ip: string): Promise<boolean> {
   const secret = envValue(env, 'TURNSTILE_SECRET_KEY')
   if (!secret) return true
   const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {

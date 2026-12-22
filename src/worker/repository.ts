@@ -1,6 +1,7 @@
 import type { Contact, ContactStatus } from '../shared/types'
 import { normalizeContactTextFields } from '../shared/contact-normalization'
 import { DAILY_EXTRACTION_LIMIT, utcDayStartIso } from '../shared/quota'
+import { parseLinksJson, type PublicCard, type PublicCardInput } from '../shared/public-cards'
 
 const LOCAL_USER_ID = 'local-user'
 
@@ -119,6 +120,23 @@ export async function ensureSchema(db: D1Database): Promise<void> {
           used_at TEXT NOT NULL DEFAULT ''
         )`,
       ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS public_cards (
+          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          slug TEXT NOT NULL UNIQUE,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          display_name TEXT NOT NULL DEFAULT '',
+          tagline TEXT NOT NULL DEFAULT '',
+          location TEXT NOT NULL DEFAULT '',
+          public_email TEXT NOT NULL DEFAULT '',
+          public_phone TEXT NOT NULL DEFAULT '',
+          links_json TEXT NOT NULL DEFAULT '[]',
+          notify_on_capture INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      ),
+      db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_public_cards_slug_lower ON public_cards(lower(slug))'),
     ])
     .catch((error: unknown) => {
       throw new Error(`Failed to ensure D1 schema: ${String(error)}`)
@@ -288,6 +306,7 @@ export async function saveExtractionJob(
 }
 
 export function rowToContact(row: ContactRow): Contact {
+  const captureInfo = parseCaptureSource(row.capture_source)
   return normalizeContactTextFields({
     id: row.id,
     name: row.name,
@@ -303,12 +322,26 @@ export function rowToContact(row: ContactRow): Contact {
     status: status(row.status),
     sourceImageKey: row.source_image_key,
     sourceImageUrl: imageUrl(row.source_image_key),
-    ...(row.capture_source ? { source: JSON.parse(row.capture_source) as Contact['source'] } : {}),
+    ...captureInfo,
     extractionConfidence: row.extraction_confidence,
     needsReview: Boolean(row.needs_review),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   })
+}
+
+function parseCaptureSource(raw: string | null | undefined): { source?: Contact['source']; captureSource?: string } {
+  if (!raw) return {}
+  if (raw === 'qr_card') return { captureSource: 'qr_card' }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { source: parsed as Contact['source'] }
+    }
+  } catch {
+    // Plain-string capture source marker (e.g. qr_card)
+  }
+  return { captureSource: raw }
 }
 
 async function addColumnIfMissing(db: D1Database, tableName: string, columnName: string, definition: string): Promise<void> {
@@ -452,4 +485,237 @@ export async function consumeLoginToken(db: D1Database, tokenHash: string, now =
     .bind(now.toISOString(), tokenHash)
     .run()
   return row.email
+}
+
+type PublicCardRow = {
+  user_id: string
+  slug: string
+  enabled: number
+  display_name: string
+  tagline: string
+  location: string
+  public_email: string
+  public_phone: string
+  links_json: string
+  notify_on_capture: number
+  created_at: string
+  updated_at: string
+  owner_email?: string
+}
+
+export class SlugConflictError extends Error {
+  constructor() {
+    super('That URL slug is already taken.')
+    this.name = 'SlugConflictError'
+  }
+}
+
+function rowToPublicCard(row: PublicCardRow): PublicCard {
+  return {
+    userId: row.user_id,
+    slug: row.slug,
+    enabled: Boolean(row.enabled),
+    displayName: row.display_name,
+    tagline: row.tagline,
+    location: row.location,
+    publicEmail: row.public_email,
+    publicPhone: row.public_phone,
+    links: parseLinksJson(row.links_json),
+    notifyOnCapture: Boolean(row.notify_on_capture),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+export async function getPublicCardByUserId(db: D1Database, userId: string): Promise<PublicCard | null> {
+  await ensureSchema(db)
+  const row = await db
+    .prepare('SELECT * FROM public_cards WHERE user_id = ? LIMIT 1')
+    .bind(userId)
+    .first<PublicCardRow>()
+  return row ? rowToPublicCard(row) : null
+}
+
+export async function getEnabledPublicCardBySlug(
+  db: D1Database,
+  slug: string,
+): Promise<{ card: PublicCard; ownerEmail: string } | null> {
+  await ensureSchema(db)
+  const row = await db
+    .prepare(
+      `SELECT public_cards.*, COALESCE(users.email, '') AS owner_email
+       FROM public_cards
+       LEFT JOIN users ON users.id = public_cards.user_id
+       WHERE lower(public_cards.slug) = lower(?) AND public_cards.enabled = 1
+       LIMIT 1`,
+    )
+    .bind(slug)
+    .first<PublicCardRow>()
+  if (!row) return null
+  return {
+    card: rowToPublicCard(row),
+    ownerEmail: row.owner_email || emailFromUserId(row.user_id),
+  }
+}
+
+export async function savePublicCard(db: D1Database, userId: string, input: PublicCardInput, userEmail?: string): Promise<PublicCard> {
+  await ensureSchema(db)
+  const now = new Date().toISOString()
+  await ensureUser(db, userId, userEmail || emailFromUserId(userId) || `${userId}@cardcap.local`, userEmail || userId, 'beta', now)
+
+  const taken = await db
+    .prepare('SELECT user_id FROM public_cards WHERE lower(slug) = lower(?) AND user_id != ? LIMIT 1')
+    .bind(input.slug, userId)
+    .first<{ user_id: string }>()
+  if (taken) {
+    throw new SlugConflictError()
+  }
+
+  const existing = await db
+    .prepare('SELECT created_at FROM public_cards WHERE user_id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ created_at: string }>()
+  const createdAt = existing?.created_at || now
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO public_cards (
+          user_id, slug, enabled, display_name, tagline, location,
+          public_email, public_phone, links_json, notify_on_capture, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          slug = excluded.slug,
+          enabled = excluded.enabled,
+          display_name = excluded.display_name,
+          tagline = excluded.tagline,
+          location = excluded.location,
+          public_email = excluded.public_email,
+          public_phone = excluded.public_phone,
+          links_json = excluded.links_json,
+          notify_on_capture = excluded.notify_on_capture,
+          updated_at = excluded.updated_at`,
+      )
+      .bind(
+        userId,
+        input.slug,
+        input.enabled ? 1 : 0,
+        input.displayName,
+        input.tagline,
+        input.location,
+        input.publicEmail,
+        input.publicPhone,
+        JSON.stringify(input.links),
+        input.notifyOnCapture ? 1 : 0,
+        createdAt,
+        now,
+      )
+      .run()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (message.includes('UNIQUE') || message.includes('unique')) {
+      throw new SlugConflictError()
+    }
+    throw error
+  }
+
+  return {
+    userId,
+    slug: input.slug,
+    enabled: input.enabled,
+    displayName: input.displayName,
+    tagline: input.tagline,
+    location: input.location,
+    publicEmail: input.publicEmail,
+    publicPhone: input.publicPhone,
+    links: input.links,
+    notifyOnCapture: input.notifyOnCapture,
+    createdAt,
+    updatedAt: now,
+  }
+}
+
+export async function createQrCapturedContact(
+  db: D1Database,
+  userId: string,
+  input: {
+    name: string
+    company: string
+    email: string
+    phone: string
+    notes: string
+    src: string
+  },
+): Promise<Contact> {
+  await ensureSchema(db)
+  const id = crypto.randomUUID()
+  const now = new Date().toISOString()
+  const phones = input.phone ? [input.phone] : []
+  const tags = Array.from(new Set(['qr-card', ...(input.src ? [input.src] : [])]))
+  const normalized = normalizeContactTextFields({
+    id,
+    name: input.name,
+    company: input.company,
+    role: '',
+    email: input.email,
+    phones,
+    website: '',
+    address: '',
+    tags,
+    notes: input.notes,
+    nextStep: '',
+    status: 'New' as ContactStatus,
+    sourceImageKey: '',
+    sourceImageUrl: '',
+    captureSource: 'qr_card',
+    extractionConfidence: 1,
+    needsReview: false,
+    createdAt: now,
+    updatedAt: now,
+  })
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO contacts (
+          id, user_id, name, company, role, email, phones_json, website, address,
+          tags_json, notes, next_step, status, source_image_key,
+          extraction_confidence, needs_review, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        normalized.id,
+        userId,
+        normalized.name,
+        normalized.company,
+        normalized.role,
+        normalized.email,
+        JSON.stringify(normalized.phones),
+        normalized.website,
+        normalized.address,
+        JSON.stringify(normalized.tags),
+        normalized.notes,
+        normalized.nextStep,
+        normalized.status,
+        normalized.sourceImageKey,
+        normalized.extractionConfidence,
+        0,
+        normalized.createdAt,
+        normalized.updatedAt,
+      ),
+    db
+      .prepare('INSERT INTO contact_sources (contact_id, capture_source) VALUES (?, ?)')
+      .bind(normalized.id, 'qr_card'),
+    db
+      .prepare("INSERT INTO import_activity (id, user_id, label, state, detail, started_at) VALUES (?, ?, ?, 'complete', ?, ?)")
+      .bind(
+        `qr-${normalized.id}`,
+        userId,
+        input.src ? `QR card swap (${input.src})` : 'QR card swap',
+        normalized.name || normalized.email || normalized.phones[0] || 'Contact captured',
+        now,
+      ),
+  ])
+
+  return normalized
 }

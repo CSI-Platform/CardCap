@@ -20,30 +20,69 @@ import {
   requestLoginLink,
   setAccountPassword,
   verifyLogin,
+  verifyTurnstile,
 } from './auth'
+import { envValue } from './config'
+import { sendQrCaptureNotificationEmail } from './email'
 import { extractCard } from './extract'
 import { readActivity, trackImport } from './import-activity'
 import { captureContact, CaptureError, publicWebsite } from './capture'
 import { accessIdentity, authenticationMode, resolveAccessUser, AccessAccountConflictError, AccessConfigurationError } from './access'
 import {
   ContactConflictError,
+  SlugConflictError,
   countExtractionJobsSince,
+  createQrCapturedContact,
   reserveCapture,
   deleteContact,
   getContact,
+  getEnabledPublicCardBySlug,
+  getPublicCardByUserId,
   listContacts,
   ownsImageKey,
   saveContact,
   saveExtractionJob,
+  savePublicCard,
 } from './repository'
+import {
+  buildPublicCardVcard,
+  isValidPublicSlug,
+  publicCardUrl,
+  sanitizeEventTag,
+  validatePublicCardInput,
+} from '../shared/public-cards'
+import { renderCardQrSvg } from '../shared/qr'
+import { renderCardNotFoundHtml, renderPublicCardHtml, renderPublicQrHtml } from './public-card-pages'
 
 type JsonObject = Record<string, unknown>
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url)
+
+    if (url.hostname.toLowerCase() === 'cc.csi.run') {
+      return new Response(null, {
+        status: 301,
+        headers: {
+          location: `https://card.csi.run${url.pathname}${url.search}`,
+          'cache-control': 'public, max-age=3600',
+        },
+      })
+    }
+
     if (!url.pathname.startsWith('/api/')) {
-      return new Response('Not found', { status: 404 })
+      try {
+        const publicResponse = await routePublicCardPage(request, env, url)
+        if (publicResponse) return publicResponse
+        const assets = (env as unknown as { ASSETS?: Fetcher }).ASSETS
+        if (assets && typeof assets.fetch === 'function') {
+          return assets.fetch(request)
+        }
+        return new Response('Not found', { status: 404 })
+      } catch (error) {
+        console.error(JSON.stringify({ level: 'error', errorType: error instanceof Error ? error.name : 'UnknownError', path: url.pathname }))
+        return new Response('Unable to complete this request.', { status: 500 })
+      }
     }
 
     try {
@@ -55,6 +94,7 @@ export default {
       if (error instanceof AccessConfigurationError) return json({ error: 'Sign-in is temporarily unavailable.' }, 503)
       if (error instanceof AccessAccountConflictError) return json({ error: 'Account access requires review.' }, 403)
       if (error instanceof ContactConflictError) return json({ error: 'Contact id is not available' }, 409)
+      if (error instanceof SlugConflictError) return json({ error: error.message }, 409)
       console.error(JSON.stringify({ level: 'error', errorType: error instanceof Error ? error.name : 'UnknownError', path: url.pathname }))
       return json({ error: 'Unable to complete this request. Please try again.' }, 500)
     }
@@ -62,6 +102,11 @@ export default {
 } satisfies ExportedHandler<Env>
 
 async function route(request: Request, env: Env, url: URL): Promise<Response> {
+  const publicConnectMatch = url.pathname.match(/^\/api\/public\/cards\/([^/]+)\/connect$/)
+  if (publicConnectMatch && request.method === 'POST') {
+    return handlePublicCardConnect(request, env, url, decodeURIComponent(publicConnectMatch[1]))
+  }
+
   const mode = authenticationMode(env)
   let accessUser = null
   if (mode === 'access') {
@@ -112,6 +157,20 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
 
   if (request.method === 'GET' && url.pathname === '/api/me') {
     return json({ email: user.email, id: user.id })
+  }
+
+  if (url.pathname === '/api/my-card') {
+    if (request.method === 'GET') {
+      const card = await getPublicCardByUserId(env.DB, user.id)
+      return json({ card, origin: canonicalOrigin(env, url) })
+    }
+    if (request.method === 'PUT') {
+      const payload: unknown = await request.json().catch(() => null)
+      const validated = validatePublicCardInput(payload)
+      if (!validated.ok) return json({ error: validated.error }, 400)
+      const card = await savePublicCard(env.DB, user.id, validated.data, user.email)
+      return json({ card, origin: canonicalOrigin(env, url) })
+    }
   }
 
   if (request.method === 'POST' && url.pathname === '/api/auth/set-password') {
@@ -405,6 +464,7 @@ function contactFromJson(payload: unknown, existing?: Contact, forcedId?: string
       url: publicWebsite(text(source.url))?.href || '',
       checkedAt: Number.isFinite(Date.parse(text(source.checkedAt))) ? new Date(text(source.checkedAt)).toISOString() : now,
     } : existing?.source,
+    captureSource: existing?.captureSource,
     extractionConfidence: number(value.extractionConfidence, existing?.extractionConfidence || 0),
     needsReview: boolean(value.needsReview, existing?.needsReview || false),
     createdAt,
@@ -428,6 +488,7 @@ function withoutImageUrl(contact: Contact): Omit<Contact, 'sourceImageUrl'> {
     status: contact.status,
     sourceImageKey: contact.sourceImageKey,
     source: contact.source,
+    captureSource: contact.captureSource,
     extractionConfidence: contact.extractionConfidence,
     needsReview: contact.needsReview,
     createdAt: contact.createdAt,
@@ -504,4 +565,180 @@ function boolean(value: unknown, fallback: boolean): boolean {
 function contactStatus(value: string): ContactStatus {
   if (value === 'Follow up' || value === 'Active' || value === 'Archived') return value
   return 'New'
+}
+
+function canonicalOrigin(env: Env, url: URL): string {
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  return (local ? url.origin : envValue(env, 'PUBLIC_ORIGIN') || url.origin).replace(/\/+$/, '')
+}
+
+function htmlResponse(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      'referrer-policy': 'strict-origin-when-cross-origin',
+    },
+  })
+}
+
+async function routePublicCardPage(request: Request, env: Env, url: URL): Promise<Response | null> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return null
+
+  const match = url.pathname.match(/^\/([A-Za-z0-9][A-Za-z0-9-]{0,30}[A-Za-z0-9])(?:\/(contact\.vcf|qr\.svg|qr))?\/?$/)
+  if (!match) return null
+
+  const rawSlug = match[1]
+  const subroute = match[2] || ''
+  const lowerSlug = rawSlug.toLowerCase()
+  if (!isValidPublicSlug(lowerSlug)) return null
+
+  if (rawSlug !== lowerSlug) {
+    const normalizedPath = subroute ? `/${lowerSlug}/${subroute}` : `/${lowerSlug}`
+    return new Response(null, {
+      status: 301,
+      headers: {
+        location: `${url.origin}${normalizedPath}${url.search}`,
+        'cache-control': 'public, max-age=3600',
+      },
+    })
+  }
+
+  const origin = canonicalOrigin(env, url)
+  const record = await getEnabledPublicCardBySlug(env.DB, lowerSlug)
+  if (!record) {
+    if (subroute === 'contact.vcf' || subroute === 'qr.svg') {
+      return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
+    }
+    return htmlResponse(renderCardNotFoundHtml(origin), 404)
+  }
+
+  const { card } = record
+  if (subroute === 'contact.vcf') {
+    const vcard = buildPublicCardVcard(card, origin)
+    return new Response(vcard, {
+      headers: {
+        'content-type': 'text/vcard; charset=utf-8',
+        'content-disposition': `attachment; filename="${card.slug}.vcf"`,
+        'cache-control': 'public, max-age=300',
+        'x-content-type-options': 'nosniff',
+      },
+    })
+  }
+
+  const src = sanitizeEventTag(url.searchParams.get('src') || '')
+  if (subroute === 'qr.svg') {
+    const svg = renderCardQrSvg(publicCardUrl(origin, card.slug, src))
+    return new Response(svg, {
+      headers: {
+        'content-type': 'image/svg+xml; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'x-content-type-options': 'nosniff',
+      },
+    })
+  }
+
+  if (subroute === 'qr') {
+    return htmlResponse(renderPublicQrHtml(card, { origin, src }), 200)
+  }
+
+  const turnstileSiteKey = envValue(env, 'TURNSTILE_SITE_KEY')
+  return htmlResponse(renderPublicCardHtml(card, { origin, src, turnstileSiteKey }), 200)
+}
+
+async function handlePublicCardConnect(request: Request, env: Env, url: URL, rawSlug: string): Promise<Response> {
+  const slug = rawSlug.trim().toLowerCase()
+  if (!isValidPublicSlug(slug)) {
+    return json({ error: 'Card not found.' }, 404)
+  }
+
+  if (Number(request.headers.get('content-length')) > 32000) {
+    return json({ error: 'Submission is too large.' }, 413)
+  }
+
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown'
+  const limiter = rateLimiter(env, 'RL_CARD_CONNECT')
+  const ipAllowed = await allowed(limiter, ip)
+  const slugAllowed = await allowed(limiter, `${ip}:${slug}`)
+  if (!ipAllowed || !slugAllowed) {
+    return json({ error: 'Too many submissions — please wait a minute.' }, 429)
+  }
+
+  const payload: unknown = await request.json().catch(() => null)
+  if (!isObject(payload)) {
+    return json({ error: 'Invalid request payload.' }, 400)
+  }
+
+  const honeypot = text(payload.website_url) || text(payload.honeypot)
+  if (honeypot) {
+    return json({ ok: true })
+  }
+
+  const name = text(payload.name).slice(0, 120)
+  const email = text(payload.email).toLowerCase().slice(0, 254)
+  const phone = text(payload.phone).slice(0, 40)
+  const company = text(payload.company).slice(0, 120)
+  const notes = text(payload.note ?? payload.notes).slice(0, 2000)
+  const src = sanitizeEventTag(text(payload.src))
+  const turnstileToken = typeof payload.turnstileToken === 'string' ? payload.turnstileToken : ''
+
+  if (!name) {
+    return json({ error: 'Please enter your name.' }, 400)
+  }
+  if (!email && !phone) {
+    return json({ error: 'Please enter an email address or phone number.' }, 400)
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return json({ error: 'Please enter a valid email address.' }, 400)
+  }
+
+  if (!(await verifyTurnstile(env, turnstileToken, ip === 'unknown' ? '' : ip))) {
+    return json({ error: 'Verification failed — please try again.' }, 400)
+  }
+
+  const record = await getEnabledPublicCardBySlug(env.DB, slug)
+  if (!record) {
+    return json({ error: 'Card not found.' }, 404)
+  }
+
+  const contact = await createQrCapturedContact(env.DB, record.card.userId, {
+    name,
+    company,
+    email,
+    phone,
+    notes,
+    src,
+  })
+
+  if (record.card.notifyOnCapture) {
+    const notifyTo = record.ownerEmail || record.card.publicEmail
+    if (notifyTo) {
+      try {
+        await sendQrCaptureNotificationEmail(env, notifyTo, {
+          cardSlug: record.card.slug,
+          name: contact.name,
+          company: contact.company,
+          email: contact.email,
+          phone: contact.phones[0] || '',
+          notes: contact.notes,
+          src,
+          origin: canonicalOrigin(env, url),
+        })
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'qr_capture_email_failed',
+            slug: record.card.slug,
+            errorType: error instanceof Error ? error.name : 'UnknownError',
+          }),
+        )
+      }
+    }
+  }
+
+  return json({ ok: true, id: contact.id }, 201)
 }

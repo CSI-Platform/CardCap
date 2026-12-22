@@ -26,6 +26,7 @@ export type Contact = {
   sourceImageKey: string
   sourceImageUrl: string
   source?: { text: string; url: string; checkedAt: string }
+  captureSource?: string
   extractionConfidence: number
   needsReview: boolean
   createdAt: string
